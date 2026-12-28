@@ -1,0 +1,6 @@
+{
+  "futures_roundtrip_fee_krw": null,
+  "cash_roundtrip_fee_per_eok_krw": null,
+  "package_reserve_krw": null,
+  "extra_slippage_ticks_per_future_side": null
+}
