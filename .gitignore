@@ -1,0 +1,8 @@
+.curve-venv/
+.venv*/
+__pycache__/
+*.pyc
+data/p0_monitor/*.csv
+data/p0_monitor/**/*.csv
+outputs/ktb-master-p0/*.xlsx
+curve_lab/config/costs.local.json
