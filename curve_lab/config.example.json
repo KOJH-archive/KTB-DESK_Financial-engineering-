@@ -33,4 +33,10 @@
   "cash_exit_kst": "15:25",
   "adverse_imbalance_threshold": null,
   "require_basket_rp_for_mixed": false
+  ,"alerts": {
+    "basis_rich_ticks": 2.0,
+    "basis_cheap_ticks": -2.0,
+    "spread_10_3_abs_bp": 3.0,
+    "cooldown_seconds": 30
+  }
 }
