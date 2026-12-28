@@ -1,6 +1,6 @@
 """Read-only monitor for the exact Excel master; no order generation."""
 from __future__ import annotations
-import argparse,threading,queue,time
+import argparse,threading,queue,time,os
 from contextlib import ExitStack
 from pathlib import Path
 from datetime import datetime,timezone
@@ -8,8 +8,9 @@ from curve_lab.master_rtd import MasterReader,MasterLog
 from curve_lab.master_pipeline import collector_lock
 from curve_lab.foreign_flow import BOOK_FIELDS, UNCHANGED_SECONDS
 from curve_lab.cash_curve import CashInputs
-from basis_engine import KST
+from basis_engine import KST, load_master
 from curve_lab.alerts import AlertConfig, AlertEngine
+from curve_lab.basket_watch import front_basket, read_basket, read_fixing, reference_basis
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -21,11 +22,15 @@ def main():
     p.add_argument("--auto-start", action="store_true", help="Start collection when the window opens")
     p.add_argument("--isolated-excel", action="store_true", help="Open the workbook read-only in a fresh Excel session")
     p.add_argument("--background-excel", action="store_true", help="Keep the dedicated Excel window in the background")
+    p.add_argument("--desk-excel", action="store_true", help="Open or reuse the editable Excel RTD workbook")
     a=p.parse_args()
     if a.background_excel and not a.isolated_excel:
         p.error("--background-excel requires --isolated-excel")
+    if a.desk_excel and a.isolated_excel:
+        p.error("--desk-excel cannot be combined with --isolated-excel")
     if not Path(a.workbook).is_file():
         p.error(f"Workbook file not found: {a.workbook}")
+    master = load_master()
     import tkinter as tk
     from tkinter import ttk,filedialog
     root=tk.Tk();root.title("KTB Curve Lab · 통합 데스크 (관찰 전용)");root.geometry("1220x920")
@@ -70,12 +75,47 @@ def main():
                     book = excel_app.books.open(str(Path(pth).resolve()), read_only=True, update_links=False)
                     stack.callback(book.close)
                 r = MasterReader(Path(pth).resolve(), excel_app=excel_app)
+                if a.desk_excel:
+                    try:
+                        r.connect()
+                    except FileNotFoundError:
+                        os.startfile(str(r.path))
                 cash_verifier, cash_inputs, next_cash = None, None, 0.0
                 while not stop.is_set():
                     t=time.monotonic()
                     try:
                         row = r.read()
                         saved = log.append(row)
+                        observed = datetime.fromisoformat(row["timestamp_utc"])
+                        contract, bonds, fixing = front_basket(master, observed)
+                        result = None
+                        reason = "계약 마스터에 유효한 근월물 바스켓이 없습니다."
+                        entries = [(*bond, None, None) for bond in bonds]
+                        if a.desk_excel:
+                            try:
+                                if r.book.api.ReadOnly:
+                                    raise ValueError("현장검증 Excel이 읽기 전용입니다. 편집 가능한 파일을 여세요.")
+                                entries = read_basket(r.book, bonds)
+                                if contract:
+                                    live_fixing = read_fixing(r.book)
+                                    if live_fixing is None:
+                                        reason = "CheckExpert 근월물 최종거래일 RTD 대기"
+                                    elif live_fixing != fixing:
+                                        reason = "CheckExpert 최종거래일과 계약 마스터 불일치"
+                                    else:
+                                        result = reference_basis(entries, row, allow_unknown_firm=True)
+                                        if result:
+                                            quality = "firm 미확인" if any(bond[5] is None for bond in entries) else "firm 확인"
+                                            reason = f"현물 수익률 기준 참고값 · {quality} · 원천 호가시각 미확인"
+                                        elif any(bond[5] is False for bond in entries):
+                                            reason = "확정 아님으로 응답한 종목이 있어 참고 계산 보류"
+                                        else:
+                                            reason = "3종 개별 수익률 RTD 또는 3선 양방향 호가 대기"
+                            except Exception as exc:
+                                reason = f"BasketYieldRTD 입력 대기 · {exc}"
+                        else:
+                            reason = "KTB_Desk_Start.bat에서 바스켓 Excel을 연결하세요."
+                        basket_snapshot = contract, entries, result, reason
                         if not cash_active.is_set():
                             cash_verifier, cash_inputs, next_cash = None, None, 0.0
                         elif t >= next_cash:
@@ -87,7 +127,7 @@ def main():
                                 cash_inputs = cash_verifier.verify(tables, datetime.now(timezone.utc))
                             except Exception:
                                 cash_verifier, cash_inputs = None, None
-                        post(("ok", row, str(saved), cash_inputs))
+                        post(("ok", row, str(saved), cash_inputs, basket_snapshot))
                     except Exception as exc:
                         cash_verifier, cash_inputs, next_cash = None, None, 0.0
                         post(("error",str(exc)))
@@ -126,7 +166,10 @@ def main():
     alert_cfg = {"rich": tk.StringVar(value="2.0"), "cheap": tk.StringVar(value="-2.0"),
                  "spread": tk.StringVar(value="3.0"), "cooldown": tk.StringVar(value="30")}
     alert_engine = AlertEngine(AlertConfig(rich_ticks=2.0, cheap_ticks=-2.0, spread_bp_abs=3.0))
-    arb_status = tk.StringVar(value="검증된 3년 바스켓·basis 데이터 대기")
+    arb_status = tk.StringVar(value="Excel RTD 연결 대기")
+    arb_metrics = tk.StringVar()
+    arb_settings = tk.StringVar(value="임계값을 비우면 해당 알림을 끕니다.")
+    unknown_firm_alerts = tk.BooleanVar(value=False)
     arb_history = tk.Listbox(arbitrage, height=8)
     def build_arbitrage():
         controls = ttk.LabelFrame(arbitrage, text="알림 임계값", padding=10); controls.pack(fill="x")
@@ -134,27 +177,66 @@ def main():
             ttk.Label(controls, text=label).grid(row=0, column=i*2, padx=4)
             ttk.Entry(controls, textvariable=alert_cfg[key], width=9).grid(row=0, column=i*2+1, padx=4)
         def apply():
+            from math import isfinite
             try:
-                alert_engine.config = AlertConfig(float(alert_cfg["rich"].get()), float(alert_cfg["cheap"].get()), float(alert_cfg["spread"].get()), float(alert_cfg["cooldown"].get()))
-                arb_status.set("알림 설정 적용됨 · 검증값에만 적용")
-            except ValueError: arb_status.set("알림 설정 오류 · 숫자를 입력하세요")
+                rich, cheap, spread, cooldown = [float(v.get()) if v.get().strip() else None for v in alert_cfg.values()]
+                if (any(v is not None and not isfinite(v) for v in (rich, cheap, spread, cooldown))
+                        or (rich is not None and rich <= 0) or (cheap is not None and cheap >= 0)
+                        or (spread is not None and spread <= 0) or cooldown is None or cooldown <= 0):
+                    raise ValueError
+                alert_engine.config = AlertConfig(rich, cheap, spread, cooldown)
+                arb_settings.set("알림 설정 적용됨")
+            except ValueError:
+                arb_settings.set("고평·스프레드·간격은 양수, 저평은 음수로 입력하세요.")
         ttk.Button(controls, text="적용", command=apply).grid(row=0, column=8, padx=6)
+        ttk.Label(controls, textvariable=arb_settings).grid(row=1, columnspan=9, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(controls, text="firm 미확인 참고 틱도 알림 받기",
+                        variable=unknown_firm_alerts).grid(row=2, columnspan=9, sticky="w", pady=(4, 0))
         ttk.Label(arbitrage, textvariable=arb_status, wraplength=1080).pack(anchor="w", pady=8)
-        ttk.LabelFrame(arbitrage, text="최근 알림", padding=8).pack(fill="both", expand=True)
+        table.pack(fill="x")
+        ttk.Label(arbitrage, textvariable=arb_metrics, font=("맑은 고딕", 11, "bold")).pack(anchor="w", pady=8)
+        ttk.Label(arbitrage, text="현물 3종 평균수익률의 표준채 환산가 기준입니다. RP·비용 반영 실행 틱은 공란입니다.",
+                  wraplength=1080).pack(anchor="w")
+        ttk.Label(arbitrage, text="최근 참고 알림 (한국시간)").pack(anchor="w", padx=8, pady=(8, 0))
         arb_history.pack(fill="both", expand=True, padx=8, pady=4)
+    table = ttk.Treeview(arbitrage, columns=("code", "isin", "maturity", "yield", "firm"), show="headings", height=3)
+    for column, caption in zip(table["columns"], ("종목", "ISIN", "만기", "수익률 (%)", "firm")):
+        table.heading(column, text=caption)
+        table.column(column, width=140, anchor="center")
+    for i in range(3):
+        table.insert("", "end", iid=str(i))
     build_arbitrage()
-    def update_arbitrage(row):
-        if not row:
-            arb_status.set("검증된 3년 바스켓·basis 데이터 대기"); return
-        basis = row.get("3y_basis_ticks", row.get("basis_3y_ticks"))
-        spread_value = row.get("futures_yield_spread_bp")
-        verified = bool(row.get("3y_book_valid")) and row.get("3y_book_firm") is True
-        if basis is None and spread_value is None:
-            arb_status.set("basis 원천값 미확인 · 10−3 수익률차만 관찰 가능")
+    def update_arbitrage(snapshot=None, timestamp=None, ready=False, spread_value=None):
+        if snapshot is None:
+            contract, known, _ = front_basket(master, datetime.now(timezone.utc))
+            bonds = [(*bond, None, None) for bond in known]
+            result, reason = None, "Excel RTD 읽기 대기"
         else:
-            arb_status.set(f"3년 basis tick: {basis if basis is not None else '—'}  ·  10−3: {spread_value if spread_value is not None else '—'} bp  ·  {'검증됨' if verified else '검증 대기'}")
-        for alert in alert_engine.evaluate(timestamp=datetime.now(timezone.utc), basis=basis, spread_bp=spread_value, verified=verified):
-            arb_history.insert(0, f"{alert['timestamp'][11:19]}  {alert['label']} = {alert['value']:.2f} (기준 {alert['threshold']:.2f})")
+            contract, bonds, result, reason = snapshot
+        observed = f"  ·  관찰 {timestamp.astimezone(KST):%H:%M:%S}" if timestamp and snapshot else ""
+        arb_status.set(f"{contract or '3선 근월물'}  ·  {reason}{observed}")
+        for i in range(3):
+            values = ("",) * 5
+            if i < len(bonds):
+                _, code, isin, maturity, y, firm = bonds[i]
+                values = (code, isin, maturity, "" if y is None else f"{y:.3f}", "" if firm is None else str(firm))
+            table.item(str(i), values=values)
+        price, rich, cheap = (f"{result[0]:.3f}", f"{result[1]:+.2f}", f"{result[2]:+.2f}") if result else ("", "", "")
+        spread_text = "" if spread_value is None else f"{spread_value:+.2f}"
+        arb_metrics.set(f"참고 환산가 {price}    매수호가 괴리 {rich} 틱    매도호가 괴리 {cheap} 틱    10−3 {spread_text} bp")
+        unknown_firm = any(bond[5] is None for bond in bonds)
+        basis_alerts_ready = ready and result is not None and (not unknown_firm or unknown_firm_alerts.get())
+        for alert in alert_engine.evaluate(timestamp=timestamp, rich_ticks=result[1] if basis_alerts_ready else None,
+                                           cheap_ticks=result[2] if basis_alerts_ready else None, spread_bp=spread_value,
+                                           verified=timestamp is not None):
+            qualifier = " [firm 미확인]" if alert["key"].startswith("basis_") and unknown_firm else ""
+            arb_history.insert(0, f"{timestamp.astimezone(KST):%H:%M:%S}  {alert['label']}{qualifier} {alert['value']:+.2f} (기준 {alert['threshold']:+.2f})")
+            if arb_history.size() > 100:
+                arb_history.delete(100, "end")
+            root.bell()
+    if a.desk_excel:
+        update_arbitrage()
+        tabs.select(arbitrage)
     latest = None
     analytics_row = None
     def on_tab(_):
@@ -215,13 +297,17 @@ def main():
         ]
         for d in rows:metrics.insert("","end",values=d)
     last_book = {}
+    last_basket_contract = None
+    changed_books = set()
     def tick():
-        nonlocal latest, analytics_row
+        nonlocal latest, analytics_row, last_basket_contract
         try:
             v=messages.get_nowait()
             if v[0]=="error":
                 state["last"]=None
                 last_book.clear()
+                changed_books.clear()
+                update_arbitrage()
                 analytics_row = None
                 if tabs.select() == str(analytics):
                     update_analytics(None)
@@ -229,16 +315,38 @@ def main():
                     update_cash(None)
                 status.set("RTD 연결 대기 / 데이터 사용 중지: "+v[1])
             else:
-                row=v[1];latest=row;show(row);state["last"]=datetime.fromisoformat(row["timestamp_utc"])
-                update_arbitrage(row)
+                row = v[1]
+                observed = datetime.fromisoformat(row["timestamp_utc"])
+                previous = state["last"]
+                latest = row
+                show(row)
+                state["last"] = observed
+                if previous is None or not 0 < (observed - previous).total_seconds() <= 4:
+                    last_book.clear()
+                    changed_books.clear()
+                snapshot = v[4]
+                if snapshot[0] != last_basket_contract:
+                    last_basket_contract = snapshot[0]
+                    last_book.pop("3y", None)
+                    changed_books.discard("3y")
                 unchanged = []
                 for tenor, label in (("3y", "3선"), ("10y", "10선")):
                     signature = tuple(row.get(f"{tenor}_{field}") for field in BOOK_FIELDS)
                     prior = last_book.get(tenor)
                     if prior is None or prior[0] != signature:
                         last_book[tenor] = signature, state["last"]
+                        if prior is not None and row[f"{tenor}_book_valid"]:
+                            changed_books.add(tenor)
                     elif (state["last"] - prior[1]).total_seconds() >= UNCHANGED_SECONDS:
                         unchanged.append(label)
+                        changed_books.discard(tenor)
+                    if not row[f"{tenor}_book_valid"]:
+                        last_book.pop(tenor, None)
+                        changed_books.discard(tenor)
+                if "3선" in unchanged:
+                    snapshot = (*snapshot[:2], None, "3선 호가 갱신 정체 의심")
+                spread_value = row["futures_yield_spread_bp"] if changed_books == {"3y", "10y"} else None
+                update_arbitrage(snapshot, observed, "3y" in changed_books, spread_value)
                 quality = f"{'·'.join(unchanged)} 호가 갱신 정체 의심" if unchanged else "RTD 원천시각 미확인"
                 status.set(f"로컬 관찰 {state['last'].astimezone(KST):%H:%M:%S}  ·  {quality}  ·  파일 {v[2]}")
                 analytics_row = row if not unchanged and all(row[f"{t}_book_valid"] for t in ("3y", "10y")) else None
@@ -249,6 +357,7 @@ def main():
         except queue.Empty:pass
         if state["last"] and (datetime.now(timezone.utc)-state["last"]).total_seconds()>4:
             status.set("로컬 관찰 지연 · 마지막 표시값 사용 중지")
+            update_arbitrage()
             if analytics_row is not None:
                 analytics_row = None
                 if tabs.select() == str(analytics):

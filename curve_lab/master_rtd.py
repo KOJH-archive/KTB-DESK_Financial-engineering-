@@ -144,6 +144,7 @@ class MasterReader:
                 if self.path.is_absolute() or self.path.parent!=Path("."):
                     if Path(b.fullname).resolve()==self.path.resolve():matches.append(b)
                 elif b.name.casefold()==self.path.name.casefold():matches.append(b)
+        if not matches:raise FileNotFoundError("엑셀에서 지정한 마스터 파일을 열어 주세요 (RTD 연결 필요).")
         if len(matches)!=1:raise RuntimeError("엑셀에서 지정한 마스터 파일을 하나만 열어 주세요 (RTD 연결 필요).")
         self.book=matches[0]
         self.last_check=None

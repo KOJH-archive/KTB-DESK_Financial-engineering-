@@ -14,7 +14,7 @@ if not defined MASTER_PYTHON goto missing_python
 if /i "%~1"=="/foreign" goto foreign
 set "MASTER_EXCEL_MODE="
 if /i "%~1"=="/isolated" set "MASTER_EXCEL_MODE=--isolated-excel"
-if /i "%~1"=="/desk" set "MASTER_EXCEL_MODE=--isolated-excel --background-excel"
+if /i "%~1"=="/desk" set "MASTER_EXCEL_MODE=--desk-excel"
 echo Python: "%MASTER_PYTHON%"
 "%MASTER_PYTHON%" -m curve_lab.master_dashboard --field-validation --auto-start %MASTER_EXCEL_MODE% --log-dir "data\p0_monitor"
 if errorlevel 1 goto fail
