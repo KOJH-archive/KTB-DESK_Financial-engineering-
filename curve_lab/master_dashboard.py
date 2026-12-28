@@ -9,6 +9,7 @@ from curve_lab.master_pipeline import collector_lock
 from curve_lab.foreign_flow import BOOK_FIELDS, UNCHANGED_SECONDS
 from curve_lab.cash_curve import CashInputs
 from basis_engine import KST
+from curve_lab.alerts import AlertConfig, AlertEngine
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -110,17 +111,50 @@ def main():
     from curve_lab.foreign_dashboard import build as build_foreign
     tabs = ttk.Notebook(root)
     tabs.pack(fill="both", expand=True, padx=10, pady=(0, 8))
-    live, foreign, spread, analytics, cash, validation = (ttk.Frame(tabs, padding=6) for _ in range(6))
+    live, foreign, spread, analytics, cash, validation, arbitrage = (ttk.Frame(tabs, padding=6) for _ in range(7))
     tabs.add(live, text="실시간 호가 · 상대가치")
     tabs.add(foreign, text="외국인 수급")
     tabs.add(spread, text="10−3 스프레드 · 선행후행")
     tabs.add(analytics, text="커브 위험 · 체결비용")
     tabs.add(cash, text="현물 커브 · 캐리·롤다운")
     tabs.add(validation, text="데이터 검증 · 비용")
+    tabs.add(arbitrage, text="3년선물 차익거래 · 알림")
     build_foreign(foreign, a.log_dir, spread_parent=spread)
     update_analytics = build_analytics(analytics)
     update_cash = build_cash_curve(cash)
     update_validation = build_validation(validation, a.log_dir)
+    alert_cfg = {"rich": tk.StringVar(value="2.0"), "cheap": tk.StringVar(value="-2.0"),
+                 "spread": tk.StringVar(value="3.0"), "cooldown": tk.StringVar(value="30")}
+    alert_engine = AlertEngine(AlertConfig(rich_ticks=2.0, cheap_ticks=-2.0, spread_bp_abs=3.0))
+    arb_status = tk.StringVar(value="검증된 3년 바스켓·basis 데이터 대기")
+    arb_history = tk.Listbox(arbitrage, height=8)
+    def build_arbitrage():
+        controls = ttk.LabelFrame(arbitrage, text="알림 임계값", padding=10); controls.pack(fill="x")
+        for i, (key, label) in enumerate((("rich", "고평 tick ≥"), ("cheap", "저평 tick ≤"), ("spread", "|10−3| bp ≥"), ("cooldown", "재알림 간격(초)"))):
+            ttk.Label(controls, text=label).grid(row=0, column=i*2, padx=4)
+            ttk.Entry(controls, textvariable=alert_cfg[key], width=9).grid(row=0, column=i*2+1, padx=4)
+        def apply():
+            try:
+                alert_engine.config = AlertConfig(float(alert_cfg["rich"].get()), float(alert_cfg["cheap"].get()), float(alert_cfg["spread"].get()), float(alert_cfg["cooldown"].get()))
+                arb_status.set("알림 설정 적용됨 · 검증값에만 적용")
+            except ValueError: arb_status.set("알림 설정 오류 · 숫자를 입력하세요")
+        ttk.Button(controls, text="적용", command=apply).grid(row=0, column=8, padx=6)
+        ttk.Label(arbitrage, textvariable=arb_status, wraplength=1080).pack(anchor="w", pady=8)
+        ttk.LabelFrame(arbitrage, text="최근 알림", padding=8).pack(fill="both", expand=True)
+        arb_history.pack(fill="both", expand=True, padx=8, pady=4)
+    build_arbitrage()
+    def update_arbitrage(row):
+        if not row:
+            arb_status.set("검증된 3년 바스켓·basis 데이터 대기"); return
+        basis = row.get("3y_basis_ticks", row.get("basis_3y_ticks"))
+        spread_value = row.get("futures_yield_spread_bp")
+        verified = bool(row.get("3y_book_valid")) and row.get("3y_book_firm") is True
+        if basis is None and spread_value is None:
+            arb_status.set("basis 원천값 미확인 · 10−3 수익률차만 관찰 가능")
+        else:
+            arb_status.set(f"3년 basis tick: {basis if basis is not None else '—'}  ·  10−3: {spread_value if spread_value is not None else '—'} bp  ·  {'검증됨' if verified else '검증 대기'}")
+        for alert in alert_engine.evaluate(timestamp=datetime.now(timezone.utc), basis=basis, spread_bp=spread_value, verified=verified):
+            arb_history.insert(0, f"{alert['timestamp'][11:19]}  {alert['label']} = {alert['value']:.2f} (기준 {alert['threshold']:.2f})")
     latest = None
     analytics_row = None
     def on_tab(_):
@@ -196,6 +230,7 @@ def main():
                 status.set("RTD 연결 대기 / 데이터 사용 중지: "+v[1])
             else:
                 row=v[1];latest=row;show(row);state["last"]=datetime.fromisoformat(row["timestamp_utc"])
+                update_arbitrage(row)
                 unchanged = []
                 for tenor, label in (("3y", "3선"), ("10y", "10선")):
                     signature = tuple(row.get(f"{tenor}_{field}") for field in BOOK_FIELDS)
